@@ -1,0 +1,113 @@
+<!-- ~ WhitCloud -->
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>fall-guys-01 - Message Board</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+    <h1>fall-guys-01 Message Board</h1>
+
+    <div class="app-info">
+        <strong>Message Board</strong> 
+    </div>
+
+    <form id="message-form">
+        <input type="text" id="message-input" placeholder="Enter your message" required>
+        <button type="submit">Post Message</button>
+        <button type="button" class="clear-btn" onclick="clearAllMessages()">Clear All</button>
+    </form>
+
+    <h2>Messages:</h2>
+    <div id="message-list"></div>
+
+    <script>
+        const STORAGE_KEY = 'fall-guys-01_messages';
+
+        function getMessages() {
+            const stored = localStorage.getItem(STORAGE_KEY);
+            return stored ? JSON.parse(stored) : [];
+        }
+
+        function saveMessages(messages) {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(messages));
+        }
+
+        function displayMessages() {
+            const messages = getMessages();
+            const list = document.getElementById('message-list');
+
+            if (messages.length === 0) {
+                list.innerHTML = '<p style="color: #666; font-style: italic;">No messages yet. Post the first one!</p>';
+                return;
+            }
+
+            list.innerHTML = '';
+            // shows newest messages first (reverse chronological order)
+            messages.reverse().forEach(msg => {
+                const messageDiv = document.createElement('div');
+                messageDiv.className = 'message-item';
+                messageDiv.innerHTML = `
+                    <span class="message-id">#${msg.id}</span>
+                    <span class="message-content">${escapeHtml(msg.content)}</span>
+                    <small style="color: #999; margin-left: 10px;">${msg.timestamp}</small>
+                `;
+                list.appendChild(messageDiv);
+            });
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        function addMessage(content) {
+            const messages = getMessages();
+            const newMessage = {
+                id: messages.length + 1,
+                content: content,
+                timestamp: new Date().toLocaleString()
+            };
+            messages.push(newMessage);
+            saveMessages(messages);
+            displayMessages();
+        }
+
+        function clearAllMessages() {
+            if (confirm('Are you sure you want to clear all messages?')) {
+                localStorage.removeItem(STORAGE_KEY);
+                displayMessages();
+            }
+        }
+
+        document.getElementById('message-form').addEventListener('submit', function (e) {
+            e.preventDefault();
+            const input = document.getElementById('message-input');
+            const content = input.value.trim();
+
+            if (content) {
+                addMessage(content);
+                input.value = '';
+                input.focus();
+            }
+        });
+
+        document.addEventListener('DOMContentLoaded', function () {
+            displayMessages();
+            document.getElementById('message-input').focus();
+
+            const messages = getMessages();
+            if (messages.length === 0) {
+                addMessage('Hello, World!');
+                addMessage('Welcome to fall-guys-01!');
+            }
+        });
+    </script>
+</body>
+
+</html>

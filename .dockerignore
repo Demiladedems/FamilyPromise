@@ -1,0 +1,4 @@
+.git
+.gitignore
+Dockerfile
+# add other files/dirs to ignore during build

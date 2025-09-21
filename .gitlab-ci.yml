@@ -1,0 +1,604 @@
+# WhitCloud Pipeline - Upstream Microservice CI
+# Builds individual microservice containers
+# Supports database type auto-detection and token security
+
+default:
+  interruptible: true
+
+services:
+  - docker:dind
+
+variables:
+  DOCKER_TLS_CERTDIR: ""
+  CI_REGISTRY_IMAGE: whitgit.whitworth.edu/2025/community-building-week/fall-guys-01/fall-guys-01-frontend
+  IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_SLUG-$CI_PIPELINE_IID
+  IMAGE_TAG: $CI_COMMIT_REF_SLUG-$CI_PIPELINE_IID
+  GITLAB_URL: "https://whitgit.whitworth.edu"
+  CI_API_V4_URL: "https://whitgit.whitworth.edu/api/v4"
+  DOWNSTREAM_PROJECT_PATH: whitcloud/production/2025/community-building-week/fall-guys-01-chart
+  
+  # Service type detection (set by project naming convention)
+  SERVICE_TYPE: "frontend"
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: never  # skips main branch
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: always  # allow manual triggers
+    - if: '$CI_COMMIT_BRANCH == "release"'
+      when: always 
+    - if: '$CI_PIPELINE_SOURCE == "trigger" && $DASHBOARD_ACCESS_ONLY == "true"'
+      when: always  # allow dashboard access only triggers (from downstream)
+    - if: '$CI_PIPELINE_SOURCE == "trigger"'
+      when: always  # allow regular triggers (from downstream)
+
+stages:
+  - rotate-tokens  
+  - build         # Builds and push Docker image with database detection
+  - trigger       
+  - dashboard     # handles dashboard access requests
+
+# Prevents CI/CD failures from expired tokens
+dependencies:
+  image: alpine:3.19
+  stage: rotate-tokens
+  timeout: 5m
+  tags:
+    - gitlab-runner
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "trigger" && $DASHBOARD_ACCESS_ONLY == "true"'
+      when: never  # skip this job for dashboard access only triggers
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual
+    - if: '$CI_COMMIT_BRANCH == "release" && $CI_COMMIT_MESSAGE =~ /Initial release/'
+      when: manual
+    - if: '$CI_COMMIT_BRANCH == "release"'
+      when: on_success
+  script:
+    - apk add --no-cache curl jq
+    - echo "Rotating downstream project access tokens..."
+    - |
+      echo "Upstream Project ID: $CI_PROJECT_ID"
+      echo "Downstream Project Path: $DOWNSTREAM_PROJECT_PATH"
+    
+    # Bypasses project access token expiration 
+    # This prevents deployment failures due to expired tokens
+    - |
+      echo "Calling token rotation operator for token burning and recreation..."
+      
+      # Build microservice paths array for upstream token rotation
+      # This should be empty - we don't want to rotate tokens in other microservice repos
+      # Instead, the operator should handle all microservice tokens in the downstream repo
+      MICROSERVICE_PATHS="[]"
+      
+      echo "Microservice paths for token rotation: $MICROSERVICE_PATHS (empty - downstream only)"
+      
+      ROTATE_RESPONSE=$(curl -sk \
+        -H "Authorization: Bearer $TOKEN_ROTATE_API_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{
+              "upstream_project_id": '$CI_PROJECT_ID',
+              "downstream_project_path": "'$DOWNSTREAM_PROJECT_PATH'",
+              "microservice_paths": '"$MICROSERVICE_PATHS"',
+              "whitgit.whitworth.edu": "'$GITLAB_URL'",
+              "namespace": "fall-guys-01"
+            }' \
+        https://tokenrotateop-api.secretops.svc:8443/rotate-tokens)
+      
+      echo "Token rotation response: $ROTATE_RESPONSE"
+      
+      # Check if rotation was successful
+      SUCCESS=$(echo $ROTATE_RESPONSE | jq -r '.success // false')
+      if [ "$SUCCESS" != "true" ]; then
+        echo "Token rotation failed!"
+        echo "Response: $ROTATE_RESPONSE"
+        exit 1
+      fi
+      
+      echo "Tokens rotated successfully!"
+      NEW_PROJECT_TOKEN=$(echo $ROTATE_RESPONSE | jq -r '.new_project_token')
+      NEW_TRIGGER_TOKEN=$(echo $ROTATE_RESPONSE | jq -r '.new_trigger_token')
+      
+      # Show information about upstream tokens that were rotated
+      UPSTREAM_TOKENS_ROTATED=$(echo $ROTATE_RESPONSE | jq -r '.upstream_tokens_rotated // {}')
+      UPSTREAM_TRIGGER_TOKENS=$(echo $ROTATE_RESPONSE | jq -r '.upstream_trigger_tokens // {}')
+      UPSTREAM_ACCESS_TOKEN=$(echo $ROTATE_RESPONSE | jq -r '.upstream_access_token // ""')
+      UPSTREAM_TRIGGER_TOKEN_MAIN=$(echo $ROTATE_RESPONSE | jq -r '.upstream_trigger_token_main // ""')
+      
+      # Show main upstream project token rotation
+      if [ -n "$UPSTREAM_ACCESS_TOKEN" ] && [ "$UPSTREAM_ACCESS_TOKEN" != "null" ] && [ "$UPSTREAM_ACCESS_TOKEN" != "" ]; then
+        echo "Upstream project access token rotated: ${UPSTREAM_ACCESS_TOKEN:0:10}..."
+      fi
+      
+      if [ -n "$UPSTREAM_TRIGGER_TOKEN_MAIN" ] && [ "$UPSTREAM_TRIGGER_TOKEN_MAIN" != "null" ] && [ "$UPSTREAM_TRIGGER_TOKEN_MAIN" != "" ]; then
+        echo "Upstream project trigger token rotated: ${UPSTREAM_TRIGGER_TOKEN_MAIN:0:10}..."
+      fi
+      
+      # Show microservice tokens that were rotated
+      if [ "$UPSTREAM_TOKENS_ROTATED" != "{}" ]; then
+        echo "Upstream microservice tokens also rotated:"
+        echo "$UPSTREAM_TOKENS_ROTATED" | jq -r 'to_entries[] | "  - \(.key): \(.value[0:10])..."'
+      fi
+      
+      # Save the new tokens as artifacts for the next stage
+      echo "NEW_PROJECT_TOKEN=$NEW_PROJECT_TOKEN" > rotated_tokens.env
+      echo "NEW_TRIGGER_TOKEN=$NEW_TRIGGER_TOKEN" >> rotated_tokens.env
+      
+      echo "Token rotation completed successfully"
+  artifacts:
+    reports:
+      dotenv: rotated_tokens.env
+    expire_in: 1 hour
+  retry:
+    max: 2
+    when:
+      - script_failure
+      - runner_system_failure
+
+# Build stage - Creates Docker image with auto detection of ports and database type
+build:
+  image: docker:latest
+  stage: build
+  needs:
+    - dependencies
+  timeout: 10m   
+  environment:
+    name: building
+    url: https://whitgit.whitworth.edu/2025/community-building-week/fall-guys-01/fall-guys-01/-/tree/$CI_COMMIT_REF_NAME
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "trigger" && $DASHBOARD_ACCESS_ONLY == "true"'
+      when: never  # skip this job for dashboard access only triggers
+    - if: '$CI_COMMIT_BRANCH == "release"'
+      when: on_success
+  script:
+    - echo "Building Docker Image for $SERVICE_TYPE service"
+    - |
+      # Prime build.env early so downstream jobs / debug steps always have an artifact
+      # even if we exit early due to credential or detection failures. Final values
+      # will be overwritten later in the build stage.
+      echo "Priming build.env artifact early"
+      {
+        echo "SERVICE_TYPE=$SERVICE_TYPE"
+        echo "IMAGE=${IMAGE:-}"
+        echo "EXPOSED_PORT="
+        echo "DATABASE_TYPE="
+        echo "PUSH_USER=${GITLAB_USER_LOGIN:-}"
+        echo "ON_MAIL_LIST=false"
+      } > build.env
+    - |
+      # Credential guard with frontend bypass logic
+      echo "DEBUG CI_REGISTRY='${CI_REGISTRY:-<unset>}'"
+      printf "DEBUG CI_REGISTRY_USER len=%s\n" "${#CI_REGISTRY_USER}"
+      printf "DEBUG CI_REGISTRY_PASSWORD len=%s\n" "${#CI_REGISTRY_PASSWORD}"
+
+      # If this is a frontend and creds are missing, skip docker login/build, still emit build.env
+      if [ "$SERVICE_TYPE" = "frontend" ] && { [ -z "${CI_REGISTRY_USER:-}" ] || [ -z "${CI_REGISTRY_PASSWORD:-}" ]; }; then
+        echo "Frontend without registry creds, skipping docker login/build"
+        # EXPOSED_PORT set (may not yet be detected; fallback to 80)
+        [ -z "${EXPOSED_PORT:-}" ] && EXPOSED_PORT="80"
+        FRONTEND_PUSH_USER="${GITLAB_USER_LOGIN:-}"  # mail detection later may refine
+        {
+          echo "SERVICE_TYPE=$SERVICE_TYPE"
+          echo "IMAGE="
+          echo "EXPOSED_PORT=$EXPOSED_PORT"
+          echo "DATABASE_TYPE=none"
+          echo "PUSH_USER=$FRONTEND_PUSH_USER"
+          echo "ON_MAIL_LIST=false"
+        } > build.env
+        echo "Early exit SUCCESS (frontend no-creds scenario)"
+        exit 0
+      fi
+
+      # For backend/api/custom we require credentials
+      if [ "$SERVICE_TYPE" != "frontend" ] && { [ -z "${CI_REGISTRY_USER:-}" ] || [ -z "${CI_REGISTRY_PASSWORD:-}" ]; }; then
+        echo "ERROR: Missing registry credentials for $SERVICE_TYPE service"
+        echo "CI_REGISTRY_USER is ${CI_REGISTRY_USER:-'UNSET'}"
+        echo "CI_REGISTRY_PASSWORD is ${CI_REGISTRY_PASSWORD:+'SET (length: '${#CI_REGISTRY_PASSWORD}')'}"
+        echo "Variables may be empty due to expansion or protection scope mismatch."
+        exit 1
+      fi
+    
+    # detect port from Dockerfile before building
+    - echo "Detecting port from Dockerfile..."
+    - |
+      if [ -f "Dockerfile" ]; then
+        echo "Found Dockerfile in repository root"
+        
+        # Extract port from EXPOSE directive
+        EXPOSED_PORT=$(awk 'tolower($1) == "expose" {print $2; exit}' Dockerfile)
+        
+        if [ -n "$EXPOSED_PORT" ]; then
+          echo "Detected exposed port: $EXPOSED_PORT"
+        else
+          echo "No EXPOSE directive found in Dockerfile"
+          # Set default ports based on service type
+          case "$SERVICE_TYPE" in
+            "frontend")
+              EXPOSED_PORT="80"
+              echo "Using default frontend port: $EXPOSED_PORT"
+              ;;
+            "backend"|"api")
+              EXPOSED_PORT="5000"
+              echo "Using default backend port: $EXPOSED_PORT"
+              ;;
+            *)
+              EXPOSED_PORT="8080"
+              echo "Using default service port: $EXPOSED_PORT"
+              ;;
+          esac
+        fi
+
+        echo "Final port for $SERVICE_TYPE: $EXPOSED_PORT"
+      else
+        echo "ERROR: No Dockerfile found in repository root!"
+        exit 1
+      fi
+    
+    # Detect database type from configuration files
+    # Supports mysql/postgres auto detection with robust fallback strategy
+    # Handles 'none' option for database-free backends
+    - echo "Detecting database type..."
+    - |
+      if [ "$SERVICE_TYPE" = "frontend" ]; then
+        echo "Frontend service detected -> skipping database detection and forcing DATABASE_TYPE=none"
+        DATABASE_TYPE="none"
+      else
+        DATABASE_TYPE="mysql"  # default fallback
+        RAW_DB_TYPE=""
+
+        # Check for database type indicators in various files
+        # Priority: .database file > package dependencies > Dockerfile keywords > fallback
+        if [ -f ".database" ]; then
+          # Direct database type file - strip comments, whitespace, and normalize
+            RAW_DB_TYPE=$(grep -v '^#' .database | grep -v '^$' | head -1 | tr '[:upper:]' '[:lower:]' | tr -d '\n\r ' | tr -d '"' | tr -d "'" || echo "")
+          if [ -n "$RAW_DB_TYPE" ]; then
+            DATABASE_TYPE="$RAW_DB_TYPE"
+            echo "Database type from .database file: '$DATABASE_TYPE'"
+          else
+            # If .database file exists but is empty, force the default (mysql)
+            DATABASE_TYPE="mysql"
+            RAW_DB_TYPE="mysql"  # mark as resolved so we don't run fallback detection
+            echo ".database file exists but is empty -> forcing default: $DATABASE_TYPE"
+          fi
+        else
+          echo "No .database file found, using automatic detection"
+        fi
+
+        # If .database was empty or missing, try dependency-based detection
+        if [ -z "$RAW_DB_TYPE" ]; then
+          echo "Attempting automatic database detection (enhanced regex)..."
+          # Dependency / source heuristics (ordered)
+          if [ -f "package.json" ] && grep -Ei '"(pg|postgres[^"]*)"' package.json >/dev/null; then
+            DATABASE_TYPE="postgres" && echo "Detected PostgreSQL from package.json dependencies"
+          elif [ -f "requirements.txt" ] && grep -Ei '(psycopg[0-9]*|postgres[q]?)' requirements.txt >/dev/null; then
+            DATABASE_TYPE="postgres" && echo "Detected PostgreSQL from requirements.txt"
+          elif [ -f "go.mod" ] && grep -Ei '(postgres|lib/pq|pgx)' go.mod >/dev/null; then
+            DATABASE_TYPE="postgres" && echo "Detected PostgreSQL from go.mod"
+          elif grep -Ei 'mysql|mariadb' Dockerfile 2>/dev/null; then
+            DATABASE_TYPE="mysql" && echo "Detected MySQL from Dockerfile"
+          elif grep -Ei 'postgres|postgresql' Dockerfile 2>/dev/null; then
+            DATABASE_TYPE="postgres" && echo "Detected PostgreSQL from Dockerfile"
+          else
+            echo "No database dependencies detected, using default: $DATABASE_TYPE"
+          fi
+        fi
+
+        # Validate and normalize database type (backend/api only)
+        case "$DATABASE_TYPE" in
+          "mysql"|"postgres"|"postgresql")
+            [ "$DATABASE_TYPE" = "postgresql" ] && DATABASE_TYPE="postgres"
+            echo "Final database type: $DATABASE_TYPE"
+            ;;
+          "none")
+            echo "Explicit 'none' database type specified"
+            ;;
+          ""|" ")
+            echo "Empty database type detected, defaulting to mysql"; DATABASE_TYPE="mysql" ;;
+          *)
+            echo "Invalid database type '$DATABASE_TYPE', defaulting to mysql"; DATABASE_TYPE="mysql" ;;
+        esac
+      fi
+    
+    # Detect mail notification opt-in
+    - echo "Checking mail notification list..."
+    - |
+      MAIL_FILE=".mail"
+      ON_MAIL_LIST="false"
+      PUSH_USER="${GITLAB_USER_LOGIN:-}"
+
+      if [ -s "$MAIL_FILE" ]; then
+        # Normalize, but never fail the job if the pipeline matches nothing
+        NORMALIZED_LIST=$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$MAIL_FILE" \
+                        | tr '[:upper:]' '[:lower:]' || true)
+        NORMALIZED_PUSH_USER=$(printf '%s' "$PUSH_USER" | tr '[:upper:]' '[:lower:]')
+
+        if printf '%s\n' "$NORMALIZED_LIST" | grep -qx "$NORMALIZED_PUSH_USER"; then
+          ON_MAIL_LIST="true"
+          echo "User '$PUSH_USER' IS on the mail list"
+        else
+          echo "User '$PUSH_USER' is NOT on the mail list"
+        fi
+      else
+        echo "No .mail file or it is empty, assuming no notifications"
+      fi
+
+
+    - echo "Logging into Whitgit Container Registry"
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+    - |
+      BASE_IMAGE=$(grep '^FROM' Dockerfile | tail -n1 | awk '{print $2}' | sed 's/AS.*//g' | xargs)
+      echo "Detected base image: $BASE_IMAGE"
+    - |
+      echo "Building Docker Image: $IMAGE"
+    - docker build --no-cache --pull --build-arg BASE_IMAGE="$BASE_IMAGE" -t $IMAGE .
+    - docker push $IMAGE
+    - |
+      echo "Successfully built and pushed $SERVICE_TYPE service image: $IMAGE"
+      # Create build environment file for downstream jobs
+      echo "SERVICE_TYPE=$SERVICE_TYPE" > build.env
+      echo "IMAGE=$IMAGE" >> build.env
+      echo "EXPOSED_PORT=$EXPOSED_PORT" >> build.env
+      echo "DATABASE_TYPE=$DATABASE_TYPE" >> build.env
+      echo "PUSH_USER=$PUSH_USER" >> build.env
+      echo "ON_MAIL_LIST=$ON_MAIL_LIST" >> build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+    expire_in: 1 hour
+
+# Deployment trigger stage
+trigger_deploy:
+  image: curlimages/curl:latest
+  stage: trigger
+  needs:
+    - build
+    - dependencies
+  timeout: 5m    
+  environment:
+    name: production
+    url: https://fall-guys-01.whitcloud.org
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "trigger" && $DASHBOARD_ACCESS_ONLY == "true"'
+      when: never  # skip this job for dashboard access only triggers
+    - if: '$CI_COMMIT_BRANCH == "release"'
+      when: on_success
+  script:
+    - |
+      echo "Triggering deployment for $SERVICE_TYPE service with rotated tokens..."
+      echo "Service type: $SERVICE_TYPE"
+      echo "Downstream project path: $DOWNSTREAM_PROJECT_PATH"
+      
+      # Use the newly rotated tokens from the previous stage
+      echo "Using newly rotated tokens..."
+      echo "New project token: $(echo $NEW_PROJECT_TOKEN | cut -c1-10)..."
+      echo "New trigger token: $(echo $NEW_TRIGGER_TOKEN | cut -c1-10)..."
+      
+      # URL-encode the project path for Whitgit API calls
+      echo "Encoding downstream project path..."
+      ENCODED_PATH=$(echo $DOWNSTREAM_PROJECT_PATH | sed 's/\//%2F/g')
+      echo "Encoded path: $ENCODED_PATH"
+    - |
+      echo "Fetching downstream project ID..."
+      echo "API URL: $CI_API_V4_URL/projects/$ENCODED_PATH"
+      RESPONSE=$(curl --silent --show-error --header "PRIVATE-TOKEN: $NEW_PROJECT_TOKEN" "$CI_API_V4_URL/projects/$ENCODED_PATH")
+      HTTP_CODE=$?
+      if [ $HTTP_CODE -ne 0 ]; then
+        echo "Curl failed with exit code: $HTTP_CODE"
+        echo "Response: $RESPONSE"
+        exit 1
+      fi
+      echo "API Response: $RESPONSE"
+    - |
+      # extract project ID with better error handling for SIGPIPE errors
+      echo "Extracting project ID from API response..."
+      PROJECT_ID=$(echo "$RESPONSE" | grep -o '"id":[0-9]*' | head -1 | grep -o '[0-9]*' || true)
+      
+      if [ -z "$PROJECT_ID" ]; then 
+        echo "ERROR: Could not find downstream project ID!"
+        echo "Response was: $RESPONSE"
+        echo ""
+        echo "=== PROJECT ID EXTRACTION FAILURE ==="
+        echo "If this project ID extraction failed, here are your options:"
+        echo ""
+        echo "1. RETRY THIS PIPELINE:"
+        echo "   - Go to this pipeline: $CI_PIPELINE_URL"
+        echo "   - Click 'Run again' on this failed trigger job"
+        echo "   - This will retry the API call and project ID extraction"
+        echo ""
+        echo "2. TRIGGER NEW DEPLOYMENT:"
+        echo "   - Push a new change to your 'release' branch to trigger a fresh build"
+        echo "   - Or manually trigger this pipeline from the UI"
+        echo ""
+        echo "3. ADMIN SUPPORT:"
+        echo "   - If repeated failures occur, please contact a WhitCloud administrator"
+        echo ""
+        echo "Common causes:"
+        echo "- Downstream project doesn't exist or was deleted"
+        echo "- Access token lacks project read permissions"
+        echo "- Whitgit API temporary connectivity issues"
+        echo "- Malformed API response (check response above)"
+        exit 1
+      fi
+      echo "Resolved Project ID: $PROJECT_ID"
+    - |
+      # Determine which variables to set based on service type
+      # Maps service types to appropriate downstream pipeline variables
+      case "$SERVICE_TYPE" in
+        "frontend")
+          TRIGGER_VAR="FRONTEND_IMAGE_TAG"
+          PORT_VAR="FRONTEND_PORT"
+          # Reassert DATABASE_TYPE override for frontend to guarantee downstream consistency
+          DATABASE_TYPE="none"
+          echo "Frontend service -> forcing DATABASE_TYPE=none for trigger stage"
+          ;;
+        "backend"|"api") 
+          TRIGGER_VAR="BACKEND_IMAGE_TAG"
+          PORT_VAR="BACKEND_PORT"
+          ;;
+        *)
+          # For custom services, use a generic service tag
+          TRIGGER_VAR="CUSTOM_SERVICE_IMAGE_TAG"
+          PORT_VAR="CUSTOM_SERVICE_PORT"
+          ;;
+      esac
+      
+      echo "Triggering downstream deployment with $TRIGGER_VAR=$IMAGE_TAG and $PORT_VAR=$EXPOSED_PORT and DATABASE_TYPE=$DATABASE_TYPE and ON_MAIL_LIST=$ON_MAIL_LIST using rotated tokens"
+      
+      RESPONSE=$(curl -s -X POST \
+        --header "PRIVATE-TOKEN: $NEW_PROJECT_TOKEN" \
+        --form "token=$NEW_TRIGGER_TOKEN" \
+        --form "ref=main" \
+        --form "variables[$TRIGGER_VAR]=$IMAGE_TAG" \
+        --form "variables[$PORT_VAR]=$EXPOSED_PORT" \
+        --form "variables[DATABASE_TYPE]=$DATABASE_TYPE" \
+        --form "variables[ON_MAIL_LIST]=$ON_MAIL_LIST" \
+        --form "variables[PUSH_USER]=$PUSH_USER" \
+        --form "variables[DOCKER_USER]=$CI_REGISTRY_USER" \
+        --form "variables[DOCKER_PASS]=$CI_REGISTRY_PASSWORD" \
+        --form "variables[DOCKER_SERVER]=$CI_REGISTRY" \
+        --form "variables[CI_API_V4_URL]=$CI_API_V4_URL" \
+        --form "variables[DOCKER_EMAIL]=" \
+        --form "variables[LOGS_ACCESS_TOKEN]=$NEW_PROJECT_TOKEN" \
+        "$CI_API_V4_URL/projects/$PROJECT_ID/trigger/pipeline")
+      
+      echo "Trigger response: $RESPONSE"
+      
+      # Extract pipeline ID with better error handling to avoid SIGPIPE
+      echo "Extracting pipeline ID from trigger response..."
+      PIPELINE_ID=$(echo "$RESPONSE" | grep -o '"id":[0-9]*' | head -1 | grep -o '[0-9]*' || true)
+      
+      if [ -z "$PIPELINE_ID" ]; then
+        echo ""
+        echo "FAILED TO TRIGGER DOWNSTREAM PIPELINE!"
+        echo "Response was: $RESPONSE"
+        echo ""
+        echo "======================================================="
+        echo "=== TROUBLESHOOTING DEPLOYMENT FAILURE ==="
+        echo "======================================================="
+        echo "If this trigger job failed, here are your options:"
+        echo ""
+        echo "1. RETRY THIS PIPELINE:"
+        echo "   - Go to this pipeline: $CI_PIPELINE_URL"
+        echo "   - Click 'Run again' on this failed trigger job"
+        echo "   - This will recreate the downstream deployment pipeline"
+        echo ""
+        echo "2. TRIGGER NEW DEPLOYMENT:"
+        echo "   - Push a new change to your 'release' branch to trigger a fresh build"
+        echo "   - Or manually trigger this pipeline from the UI"
+        echo ""
+        echo "Common causes:"
+        echo "- Whitgit runner ephemeral issues (script_failure, runner_system_failure)"
+        echo "- Timing issues with downstream API responses (SIGPIPE errors)"
+        echo "- Downstream project permissions (less common but possible)"
+        echo "- Transient Whitgit connectivity issues"
+        echo "- Malformed trigger response (check response above)"
+        echo "======================================================="
+        exit 1
+      fi
+      
+      echo "PIPELINE_ID=$PIPELINE_ID" > pipeline.env
+      echo "PROJECT_ID=$PROJECT_ID" >> pipeline.env
+      echo "Successfully triggered downstream pipeline: $PIPELINE_ID"
+      echo "Service: $SERVICE_TYPE"
+      echo "Variable: $TRIGGER_VAR"
+      echo "Tag: $IMAGE_TAG"
+      echo "Port: $EXPOSED_PORT"
+      echo "Full Image: $IMAGE"
+      echo "Downstream URL: https://whitgit.whitworth.edu/$DOWNSTREAM_PROJECT_PATH/-/pipelines/$PIPELINE_ID"
+  artifacts:
+    paths:
+      - pipeline.env
+    expire_in: 1 day
+  retry:
+    max: 2
+    when:
+      - script_failure
+      - runner_system_failure
+
+# Dashboard access stage - Handles dashboard information requests from downstream
+dashboard_access:
+  stage: dashboard
+  timeout: 10m
+  # This job runs in two scenarios:
+  # 1. Triggered by downstream post-deploy stage (reverse trigger pattern)
+  # 2. Manual trigger for dashboard access only
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "trigger" && $DASHBOARD_ACCESS_ONLY == "true"'
+      when: always  # dashboard access only trigger from downstream
+    - if: '$CI_PIPELINE_SOURCE == "trigger"'
+      when: always  # regular trigger (legacy support)
+    - when: never
+  script:
+    - apk add --no-cache jq curl
+    - echo "=== Dashboard Access Job Triggered by Downstream ==="
+    - |
+      echo "Service: $SERVICE_TYPE"
+    - echo "Triggered by downstream post-deploy completion"
+    - |
+      echo "=== Debug: Available Variables ==="
+      echo "DOWNSTREAM_PIPELINE_ID: $DOWNSTREAM_PIPELINE_ID"
+      echo "DOWNSTREAM_PROJECT_ID: $DOWNSTREAM_PROJECT_ID"
+      echo "DASHBOARD_INFO_B64: ${DASHBOARD_INFO_B64:0:50}..." 
+      echo "SERVICE_TYPE: $SERVICE_TYPE"
+      echo "CI_API_V4_URL: $CI_API_V4_URL"
+    
+    # Extract pipeline info from trigger variables
+    # Downstream sends base64-encoded dashboard information via trigger
+    - |
+      if [ -n "$DOWNSTREAM_PIPELINE_ID" ] && [ -n "$DOWNSTREAM_PROJECT_ID" ] && [ -n "$DASHBOARD_INFO_B64" ]; then
+        echo "Downstream pipeline ID: $DOWNSTREAM_PIPELINE_ID"
+        echo "Downstream project ID: $DOWNSTREAM_PROJECT_ID"
+        echo "Dashboard info received via trigger variables"
+      else
+        echo "Missing required information from trigger"
+        echo "DOWNSTREAM_PIPELINE_ID: $DOWNSTREAM_PIPELINE_ID"
+        echo "DOWNSTREAM_PROJECT_ID: $DOWNSTREAM_PROJECT_ID"
+        echo "DASHBOARD_INFO_B64: ${DASHBOARD_INFO_B64:0:50}..."
+        exit 1
+      fi
+    
+    # Decode and display dashboard access details
+    # Base64 decode prevents special characters from breaking pipeline variables
+    - echo "Processing dashboard access details..."
+    - |
+      if [ -n "$DASHBOARD_INFO_B64" ]; then
+        echo "Decoding dashboard information..."
+        echo "$DASHBOARD_INFO_B64" | base64 -d > access-details.txt
+        
+        if [ -f access-details.txt ] && [ -s access-details.txt ]; then
+          echo "=== DASHBOARD ACCESS DETAILS ==="
+          cat access-details.txt
+          echo ""
+          echo "=== PIPELINE TRACEABILITY ==="
+          echo "Triggered by: Downstream deployment completion"
+          echo "Source: $CI_PIPELINE_SOURCE"
+          echo "Upstream Build: $CI_PIPELINE_URL"
+          echo "Service Type: $SERVICE_TYPE"
+          if [ -n "$DOWNSTREAM_PIPELINE_ID" ]; then
+            echo "Deployment Pipeline: https://whitgit.whitworth.edu/$DOWNSTREAM_PROJECT_PATH/-/pipelines/$DOWNSTREAM_PIPELINE_ID"
+          fi
+          echo ""
+          echo "=== REDEPLOYMENT OPTIONS ==="
+          echo "To redeploy this service:"
+          echo "1. Push new code to 'release' branch for fresh build + deploy"
+          echo "2. Retry the 'trigger_deploy' job in the previous pipeline to redeploy same image"
+          echo "================================="
+        else
+          echo "Failed to decode dashboard information"
+          exit 1
+        fi
+      else
+        echo "No dashboard information provided in trigger"
+        exit 1
+      fi
+      
+    - echo "$SERVICE_TYPE dashboard access information retrieved successfully"
+  artifacts:
+    paths:
+      - access-details.txt
+    expire_in: 1 day
+  retry:
+    max: 2

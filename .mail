@@ -1,0 +1,25 @@
+# WhitCloud email notification configuration
+#
+# This file lists usernames who wish to receive release notifications.
+# Students can remove themselves if they don't want emails.
+#
+# Usage:
+#   - Only one username per line
+#   - Only the user who pushed to release will receive the email
+#   - Assumes that your email is <your username>@my.whitworth.edu
+#
+
+echapman26
+jhanson26
+adeb26
+alindgren28
+ayunin24
+bcross27
+braydenallen29
+cbailey28
+cfrazee29
+desvelt28
+dtope-babalola28
+nmitton28
+nvanliew28
+towusu26
